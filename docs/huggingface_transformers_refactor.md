@@ -1,5 +1,7 @@
 # DINOv3 Transformers移行・可読性改善仕様
 
+本書のcrop・paddingに関する記述は当時の移行範囲を示す。後続の[黒パディング仕様](fixed_crop_black_padding.md)は実装済み・手動確認待ちであり、現在はそちらを優先する。固定cropはYAMLで1440、画像外は0埋めし、resizeしない。
+
 ## 目的
 
 推論APIの後続仕様は[DINOv3推論API仕様](dinov3_inference_api.md)を参照する。本書の構成・特徴量条件のうち、推論部と画像整形部の責務に関する説明は同仕様に従う。

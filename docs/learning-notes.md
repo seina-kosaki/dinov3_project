@@ -37,3 +37,19 @@
 ## キーワード専用引数
 
 関数定義の`*`より後ろに置いた引数は、呼び出し時に名前を付けて渡します。位置引数にもできますが、設定値の順番を間違えにくくするために使います。
+
+## Pillow `Image.crop`の画像外0埋め
+
+`image.crop((x1, y1, x2, y2))`は右端・下端を含まない範囲を取り出し、画像外を0で埋めます。RGBでは黒、`L` maskや`F` depthでは0になり、modeと画像内の画素値を保ちます。使わない場合は同modeの0画像を作り、画像内の重なり部分を`paste`します。既存のcrop処理だけでresizeなしのpaddingを実現するために使います。
+
+## `type(value) is int`
+
+値の型が厳密に整数かを確認します。`isinstance(value, int) and not isinstance(value, bool)`でも整数を判定できますが、真偽値を整数として通さずcrop座標のJSON契約を守るために使います。
+
+## NumPy `np.s_`
+
+`np.s_[top:bottom, left:right]`は配列の矩形範囲を表すsliceの組を作ります。`(slice(top, bottom), slice(left, right))`でも書けます。テストで元画像と出力画像の対応範囲を名前付き変数へ分けるために使います。
+
+## Pydantic `model_fields`
+
+`Settings.model_fields["use_depth"].default`は設定フィールドの定義上の既定値を取得します。使わない場合はYAML設定ソースを差し替えて設定を生成し、既定値を確認します。ユーザーのYAML値とは別に、モデル定義の既定値をテストするために使います。

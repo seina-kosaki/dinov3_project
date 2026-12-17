@@ -31,11 +31,14 @@ class SessionSam3Repository:
         data_root: Path,
         timeout_seconds: float,
         targets: Sequence[tuple[str, str | None]] | None = None,
+        *,
+        use_depth: bool = True,
     ) -> None:
         """共有データのroot、読み取り用timeout、任意の対象条件を保持する。"""
         self.data_root = Path(data_root).resolve()
         self.timeout_seconds = timeout_seconds
         self.targets = tuple(targets) if targets is not None else None
+        self.use_depth = use_depth
 
     def load_ready_samples(self) -> SampleLoadResult:
         """選択したsession DBから承認済みsampleを集め、読み取り契約を検証する。
@@ -52,11 +55,15 @@ class SessionSam3Repository:
 
         samples: list[ReadySample] = []
         issues: list[str] = []
+        depth_issues: list[str] = []
+        ready_count = 0
         for database_path in database_paths:
-            found, problems = self._load_database(database_path)
-            samples.extend(found)
-            issues.extend(problems)
-        return SampleLoadResult(tuple(samples), tuple(issues))
+            loaded = self._load_database(database_path)
+            samples.extend(loaded.samples)
+            issues.extend(loaded.issues)
+            depth_issues.extend(loaded.depth_issues)
+            ready_count += loaded.ready_count
+        return SampleLoadResult(tuple(samples), tuple(issues), tuple(depth_issues), ready_count)
 
     def _find_database_paths(self) -> list[Path]:
         """root内のDBを安全に列挙し、指定条件に一致するものだけ返す。"""
@@ -129,10 +136,10 @@ class SessionSam3Repository:
             raise DataContractError(f"元RGBのhashが変更されている: {sample.sample_id}")
         if sha256_of_file(sample.mask_path) != sample.mask_sha256:
             raise DataContractError(f"元maskのhashが変更されている: {sample.sample_id}")
-        if not sample.depth_path.is_file():
+        if self.use_depth and (sample.depth_path is None or not sample.depth_path.is_file()):
             raise DataContractError(f"CNN受け渡し用depthが存在しない: {sample.sample_id}")
 
-    def _load_database(self, database_path: Path) -> tuple[list[ReadySample], list[str]]:
+    def _load_database(self, database_path: Path) -> SampleLoadResult:
         """1つのsession DBを走査し、sample生成または不正行の回収を行う。
 
         Args:
@@ -144,23 +151,35 @@ class SessionSam3Repository:
         capture_date = database_path.parents[1].name
         samples: list[ReadySample] = []
         issues: list[str] = []
+        depth_issues: list[str] = []
         with self._connection(database_path) as connection:
             try:
                 cursor = connection.execute(READY_QUERY)
             except sqlite3.Error as error:
-                return [], [f"{database_path}: {READY_TABLE}を読めない: {error}"]
+                return SampleLoadResult((), (f"{database_path}: {READY_TABLE}を読めない: {error}",))
             columns = {column[0] for column in cursor.description}
             missing = REQUIRED_READY_COLUMNS - columns
             if missing:
-                return [], [f"{database_path}: 必須列がない: {', '.join(sorted(missing))}"]
-            for row in cursor.fetchall():
+                return SampleLoadResult((), (f"{database_path}: 必須列がない: {', '.join(sorted(missing))}",))
+            rows = cursor.fetchall()
+            for row in rows:
+                depth_path = None
+                if self.use_depth:
+                    try:
+                        depth_path = self._resolve_depth(row["depth_path"])
+                    except DataContractError as error:
+                        problem = f"{database_path.parent.name}/{row['image_id']}: {error}"
+                        depth_issues.append(problem)
+                        issues.append(problem)
                 try:
-                    samples.append(self._to_sample(dict(row), capture_date, database_path))
+                    sample = self._to_sample(dict(row), capture_date, database_path, depth_path)
+                    if not self.use_depth or depth_path is not None:
+                        samples.append(sample)
                 except (DataContractError, KeyError, TypeError, ValueError) as error:
                     issues.append(f"{database_path.parent.name}/{row['image_id']}: {error}")
-        return samples, issues
+        return SampleLoadResult(tuple(samples), tuple(issues), tuple(depth_issues), len(rows))
 
-    def _to_sample(self, row: dict[str, Any], capture_date: str, database_path: Path) -> ReadySample:
+    def _to_sample(self, row: dict[str, Any], capture_date: str, database_path: Path, depth_path: Path | None) -> ReadySample:
         """DB rowを検証し、共有root内の安全なfile参照へ変換する。
 
         Args:
@@ -175,8 +194,8 @@ class SessionSam3Repository:
             DataContractError: 必須情報やasset pathが不正な場合。
             KeyError: 必須列がrowにない場合。
         """
-        if not row["source_path"] or not row["mask_path"] or not row["depth_path"]:
-            raise DataContractError("RGB・depth・maskのpathが揃っていない")
+        if not row["source_path"] or not row["mask_path"]:
+            raise DataContractError("RGB・maskのpathが揃っていない")
         if not row["approval_id"] or not row["review_event_id"]:
             raise DataContractError("画像承認または物体採用イベントがない")
 
@@ -189,7 +208,7 @@ class SessionSam3Repository:
             instrument_uid=str(row["instrument_uid"]),
             rgb_path=self._resolve_asset(str(row["source_path"])),
             mask_path=self._resolve_asset(str(row["mask_path"])),
-            depth_path=self._resolve_asset(str(row["depth_path"])),
+            depth_path=depth_path,
             rgb_sha256=str(row["source_sha256"]),
             mask_sha256=str(row["mask_sha256"]),
             database_path=database_path,
@@ -202,6 +221,14 @@ class SessionSam3Repository:
             ),
             fingerprint=fingerprint,
         )
+
+    def _resolve_depth(self, value: Any) -> Path:
+        if value is None or not str(value).strip():
+            raise DataContractError("depth pathが空またはNULL")
+        try:
+            return self._resolve_asset(str(value))
+        except DataContractError as error:
+            raise DataContractError(f"depth入力不備: {error}") from error
 
     def _resolve_asset(self, value: str) -> Path:
         """共有root内にある相対asset pathを安全に解決する。

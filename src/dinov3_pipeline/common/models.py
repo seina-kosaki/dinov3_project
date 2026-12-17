@@ -23,7 +23,7 @@ class ReadySample:
     instrument_uid: str
     rgb_path: Path
     mask_path: Path
-    depth_path: Path
+    depth_path: Path | None
     rgb_sha256: str
     mask_sha256: str
     database_path: Path
@@ -42,6 +42,8 @@ class SampleLoadResult:
 
     samples: tuple[ReadySample, ...]
     issues: tuple[str, ...]
+    depth_issues: tuple[str, ...] = ()
+    ready_count: int = 0
 
 
 @dataclass(frozen=True)

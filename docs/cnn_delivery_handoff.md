@@ -68,6 +68,6 @@ C:\work\SPD\dinov3_delivery\cnn\<dataset_version>/
 
 入力元は`shared_data/<日付>/<session_id>/metadata.sqlite3`である。`sam3_dino_results.is_dino_ready=1`だけを対象にし、元RGB・maskのhash、depthの存在、三画像の寸法一致を確認する。承認状態は抽出前後に再検証する。
 
-既定crop sizeは672であり、既定モデル`facebook/dinov3-vits16-pretrain-lvd1689m`のpatch size 16で割り切れる。mask全体が設定cropに収まらないsampleはresizeで縮めず除外し、issueへ記録する。crop size/modelを変える実行は別の`dataset_version`で保存する。`model_name`は移行仕様に列挙した公式Hugging FaceモデルIDのみ受け付け、旧別名は受け付けない。
+crop sizeは設定値を使い、モデルのpatch sizeで割り切れる必要がある。mask全体が設定cropに収まらないsampleはresizeで縮めず除外し、issueへ記録する。画像外の[黒パディング](fixed_crop_black_padding.md)は実装済み・手動確認待ちで、YAMLの設定値は1440。crop size/modelを変える実行は別の`dataset_version`で保存する。`model_name`は移行仕様に列挙した公式Hugging FaceモデルIDのみ受け付け、旧別名は受け付けない。
 
 このcrop処理はdepthのピクセル値と寸法を保つが、RGB/depthの撮影時位置合わせやdepth値の物理単位を保証しない。depthを学習入力に使う前に、撮影側で位置合わせと単位を確認する。

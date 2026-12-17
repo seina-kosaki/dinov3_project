@@ -187,6 +187,18 @@ def test_extract_valid_sample_returns_patch_grid_shape(
     assert features["feature"].shape == (GRID, GRID, HIDDEN_SIZE)
 
 
+def test_extract_1440_fixed_crop_returns_five_90_by_90_maps() -> None:
+    backbone = FakeBackbone(token_count=90 * 90 + 5)
+    image = Image.new("RGB", (1440, 1440), RGB_COLOR)
+    with _hub(backbone):
+        features = _extractor().infer(image)
+    assert len(features) == 5
+    for feature in features.values():
+        assert feature.shape == (90, 90, HIDDEN_SIZE)
+        assert feature.dtype == np.float32
+    assert backbone.last_input.shape == (1, 3, 1440, 1440)
+
+
 def test_extract_valid_sample_saves_float32_npy(
     extracted: tuple[dict[str, np.ndarray], FakeBackbone],
 ) -> None:

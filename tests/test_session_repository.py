@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -209,4 +210,62 @@ def test_validate_sample_mask_file_modified_raises_contract_error(
 
     # 実行・検証
     with pytest.raises(DataContractError, match="maskのhash"):
+        repository.validate_sample(sample)
+
+
+@pytest.mark.parametrize("depth_path", [None, "", "   ", "missing.tiff", "existing"])
+def test_depth_disabled_skips_resolution_and_validation(
+    session_root: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    depth_path: str | None,
+) -> None:
+    root, database_path = session_root
+    if depth_path != "existing":
+        with sqlite3.connect(database_path) as connection:
+            connection.execute("UPDATE sam3_dino_results SET depth_path = ? WHERE is_dino_ready = 1", (depth_path,))
+    repository = SessionSam3Repository(root, TIMEOUT_SECONDS, use_depth=False)
+
+    def unexpected(value: object) -> None:
+        pytest.fail("depth無効時にdepth pathを検証した")
+
+    monkeypatch.setattr(repository, "_resolve_depth", unexpected)
+    loaded = repository.load_ready_samples()
+    assert loaded.ready_count == 1
+    assert loaded.issues == loaded.depth_issues == ()
+    assert loaded.samples[0].depth_path is None
+    repository.validate_sample(loaded.samples[0])
+    repository.validate_sample(replace(loaded.samples[0], depth_path=root / "missing.tiff"))
+
+
+def test_depth_required_checks_rows_with_invalid_rgb_and_approval(
+    session_root: tuple[Path, Path],
+) -> None:
+    root, database_path = session_root
+    _execute(database_path, "UPDATE sam3_dino_results SET depth_path = NULL, source_path = '', approval_id = NULL WHERE is_dino_ready = 1")
+    loaded = SessionSam3Repository(root, TIMEOUT_SECONDS).load_ready_samples()
+    assert loaded.samples == ()
+    assert loaded.ready_count == 1
+    assert loaded.depth_issues == ("session-001/image-001: depth pathが空またはNULL",)
+    assert any("RGB" in issue for issue in loaded.issues)
+
+
+@pytest.mark.parametrize("field", ["source_path", "mask_path", "approval_id", "review_event_id"])
+def test_depth_disabled_preserves_required_input_validation(session_root: tuple[Path, Path], field: str) -> None:
+    root, database_path = session_root
+    _execute(database_path, f"UPDATE sam3_dino_results SET {field} = NULL WHERE is_dino_ready = 1")
+    loaded = SessionSam3Repository(root, TIMEOUT_SECONDS, use_depth=False).load_ready_samples()
+    assert loaded.samples == ()
+    assert loaded.issues
+    assert not loaded.depth_issues
+
+
+def test_depth_disabled_preserves_revocation_and_original_hash_checks(session_root: tuple[Path, Path]) -> None:
+    root, database_path = session_root
+    repository = SessionSam3Repository(root, TIMEOUT_SECONDS, use_depth=False)
+    sample = repository.load_ready_samples().samples[0]
+    Image.new("RGB", (64, 64), (1, 2, 3)).save(sample.rgb_path)
+    with pytest.raises(DataContractError, match="RGBのhash"):
+        repository.validate_sample(sample)
+    _execute(database_path, "UPDATE sam3_dino_results SET is_dino_ready = 0")
+    with pytest.raises(DataContractError, match="変更または失効"):
         repository.validate_sample(sample)

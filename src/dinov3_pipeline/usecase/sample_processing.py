@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,8 +60,10 @@ def process_approved_samples(
     # 学習メモ: `*`より後ろは名前付きで渡す。位置引数でも書けるが、設定値の取り違えを防ぐ。
     *,
     dataset_version: str,
+    use_depth: bool = True,
     mask_depth: bool = True,
     mask_rgb_background: bool = True,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> DeliverySummary:
     """承認済み物体から特徴量を抽出し、CNN bundleとdebugを公開する。
 
@@ -80,16 +83,20 @@ def process_approved_samples(
     Raises:
         DataContractError: 承認済み物体が無い、または全物体の抽出に失敗した場合。
     """
+    if use_depth and loaded.depth_issues:
+        raise DataContractError("depth不足のため対象全体を実行できない: " + "; ".join(loaded.depth_issues))
     if not loaded.samples:
         raise DataContractError("is_dino_ready=1の有効なsampleがない")
 
     records: list[tuple[ReadySample, CroppedInputs, FeatureSet]] = []
     issues = list(loaded.issues)
     failed: list[str] = []
+    if progress is not None:
+        progress("inference_start", 0, len(loaded.samples))
     for sample in loaded.samples:
         try:
             repository.validate_sample(sample)
-            cropped = prepare_crop(sample, crop_size, mask_depth, mask_rgb_background)
+            cropped = prepare_crop(sample, crop_size, mask_depth, mask_rgb_background, use_depth=use_depth)
             inference_mask = cropped.mask if mask_rgb_background else None
             features = extractor.infer(cropped.rgb, inference_mask)
             feature_set = FeatureSet(features, extractor.model_name)
@@ -101,6 +108,8 @@ def process_approved_samples(
             LOGGER.exception("sample %sの抽出に失敗した", sample.sample_id)
             issues.append(f"{sample.session_id}/{sample.image_id}: DINO抽出: {error}")
             failed.append(sample.sample_id)
+        if progress is not None:
+            progress("inference", len(records) + len(failed), len(failed))
 
     if not records:
         raise DataContractError("全てのready sampleでDINO抽出に失敗した")
@@ -112,8 +121,8 @@ def process_approved_samples(
         issues,
         mask_depth=mask_depth,
         mask_rgb_background=mask_rgb_background,
+        use_depth=use_depth,
+        progress=progress,
     )
 
-    return DeliverySummary(
-        output, len(loaded.samples), output.exported_count, tuple(failed)
-    )
+    return DeliverySummary(output, len(loaded.samples), output.exported_count, tuple(failed))

@@ -124,6 +124,7 @@ class Settings(BaseSettings):
     pretrain_dataset: str
     device: str | None = None
     crop_size: int = Field(gt=0)
+    use_depth: bool = True
     mask_depth: bool
     mask_rgb_background: bool
     sqlite_timeout_seconds: float = Field(gt=0)

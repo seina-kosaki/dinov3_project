@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import numpy as np
 import pytest
 from conftest import DEPTH_VALUE, RGB_COLOR, SampleFactory
@@ -24,6 +25,95 @@ from dinov3_pipeline.common.models import DataContractError
 from dinov3_pipeline.data_loading.preprocessing import prepare_crop
 
 CROP_SIZE = 32
+
+
+@pytest.mark.parametrize("mask_depth", [False, True])
+@pytest.mark.parametrize("mask_rgb_background", [False, True])
+@pytest.mark.parametrize(
+    ("image_size", "mask_box", "crop_size", "expected_box"),
+    [
+        ((1440, 1080), (20, 40, 1420, 1040), 1440, (0, -180, 1440, 1260)),
+        ((20, 64), (0, 0, 8, 8), 32, (-6, 0, 26, 32)),
+        ((64, 21), (56, 13, 64, 21), 32, (32, -5, 64, 27)),
+        ((21, 19), (0, 0, 21, 19), 32, (-5, -6, 27, 26)),
+        ((64, 64), (40, 36, 48, 44), 32, (28, 24, 60, 56)),
+        ((64, 64), (0, 0, 8, 8), 32, (0, 0, 32, 32)),
+    ],
+)
+def test_prepare_crop_fixed_padding_preserves_coordinates_and_pixels(
+    make_sample: SampleFactory, image_size, mask_box, crop_size, expected_box,
+    mask_depth: bool, mask_rgb_background: bool,
+) -> None:
+    sample = make_sample()
+    width, height = image_size
+    source_rgb = np.full((height, width, 3), RGB_COLOR, dtype=np.uint8)
+    source_depth = np.arange(width * height, dtype=np.float32).reshape(height, width) / 4 + 0.25
+    source_mask = np.zeros((height, width), dtype=np.uint8)
+    left, top, right, bottom = mask_box
+    source_mask[top:bottom, left:right] = 17
+    Image.fromarray(source_rgb).save(sample.rgb_path)
+    Image.fromarray(source_mask).save(sample.mask_path)
+    Image.fromarray(source_depth).save(sample.depth_path)
+    original_bytes = [path.read_bytes() for path in (sample.rgb_path, sample.mask_path, sample.depth_path)]
+
+    cropped = prepare_crop(sample, crop_size, mask_depth, mask_rgb_background)
+
+    assert cropped.crop_box == expected_box
+    assert cropped.rgb.size == cropped.mask.size == cropped.depth.size == (crop_size, crop_size)
+    assert cropped.depth.mode == "F"
+    x1, y1, x2, y2 = expected_box
+    source_left, source_top = max(x1, 0), max(y1, 0)
+    source_right, source_bottom = min(x2, width), min(y2, height)
+    target = np.s_[source_top - y1:source_bottom - y1, source_left - x1:source_right - x1]
+    source = np.s_[source_top:source_bottom, source_left:source_right]
+    expected_mask = np.zeros((crop_size, crop_size), dtype=np.uint8)
+    expected_mask[target] = (source_mask[source] > 0) * 255
+    expected_rgb = np.zeros((crop_size, crop_size, 3), dtype=np.uint8)
+    expected_rgb[target] = source_rgb[source]
+    expected_depth = np.zeros((crop_size, crop_size), dtype=np.float32)
+    expected_depth[target] = source_depth[source]
+    if mask_rgb_background:
+        expected_rgb[expected_mask == 0] = 0
+    if mask_depth:
+        expected_depth[expected_mask == 0] = 0
+    np.testing.assert_array_equal(np.asarray(cropped.mask), expected_mask)
+    np.testing.assert_array_equal(np.asarray(cropped.rgb), expected_rgb)
+    np.testing.assert_array_equal(np.asarray(cropped.depth), expected_depth)
+    assert np.count_nonzero(expected_mask) == (right - left) * (bottom - top)
+    assert original_bytes == [path.read_bytes() for path in (sample.rgb_path, sample.mask_path, sample.depth_path)]
+
+
+def test_prepare_crop_padding_depth_disabled_does_not_open_depth(
+    make_sample: SampleFactory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample = make_sample(size=21, mask_box=(0, 0, 21, 21))
+    original_open = Image.open
+
+    def open_without_depth(path, *args, **kwargs):
+        assert path != sample.depth_path
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", open_without_depth)
+    cropped = prepare_crop(sample, CROP_SIZE, use_depth=False, mask_rgb_background=False)
+    assert cropped.depth is None
+    assert cropped.crop_box == (-5, -5, 27, 27)
+    assert cropped.rgb.getpixel((0, 0)) == (0, 0, 0)
+
+
+def test_prepare_crop_padding_still_rejects_foreground_larger_than_crop(make_sample: SampleFactory) -> None:
+    sample = make_sample()
+    Image.new("RGB", (64, 21)).save(sample.rgb_path)
+    Image.new("L", (64, 21), 255).save(sample.mask_path)
+    Image.new("F", (64, 21)).save(sample.depth_path)
+    with pytest.raises(DataContractError, match="収まらない"):
+        prepare_crop(sample, CROP_SIZE)
+
+
+def test_prepare_crop_padding_still_rejects_depth_size_mismatch(make_sample: SampleFactory) -> None:
+    sample = make_sample(size=21, mask_box=(0, 0, 8, 8))
+    Image.new("F", (1, 1)).save(sample.depth_path)
+    with pytest.raises(DataContractError, match="寸法が一致しない"):
+        prepare_crop(sample, CROP_SIZE)
 
 
 def test_prepare_crop_object_inside_image_returns_box_centered_on_mask(
@@ -181,4 +271,41 @@ def test_prepare_crop_size_mismatch_raises_contract_error(
 
     # 実行・検証
     with pytest.raises(DataContractError, match="寸法が一致しない"):
+        prepare_crop(sample, CROP_SIZE)
+
+
+@pytest.mark.parametrize("mask_depth", [False, True])
+@pytest.mark.parametrize("depth_state", ["none", "missing", "wrong_size"])
+def test_prepare_crop_depth_disabled_returns_rgb_mask_only(
+    make_sample: SampleFactory,
+    mask_depth: bool,
+    depth_state: str,
+) -> None:
+    sample = make_sample()
+    if depth_state == "none":
+        sample = replace(sample, depth_path=None)
+    elif depth_state == "missing":
+        sample = replace(sample, depth_path=sample.rgb_path.parent / "missing.tiff")
+    else:
+        Image.new("F", (1, 1), 42).save(sample.depth_path)
+    cropped = prepare_crop(sample, CROP_SIZE, mask_depth=mask_depth, use_depth=False)
+    assert cropped.depth is None
+    assert cropped.crop_box == (28, 24, 60, 56)
+    assert cropped.rgb.size == cropped.mask.size == (CROP_SIZE, CROP_SIZE)
+    assert cropped.rgb.getpixel((16, 16)) == RGB_COLOR
+
+
+@pytest.mark.parametrize("invalid_mask", ["wrong_size", "empty", "too_large"])
+def test_prepare_crop_depth_disabled_still_rejects_invalid_mask(make_sample: SampleFactory, invalid_mask: str) -> None:
+    sample = make_sample()
+    size = (1, 1) if invalid_mask == "wrong_size" else (64, 64)
+    value = 0 if invalid_mask == "empty" else 255
+    Image.new("L", size, value).save(sample.mask_path)
+    with pytest.raises(DataContractError):
+        prepare_crop(sample, CROP_SIZE, use_depth=False)
+
+
+def test_prepare_crop_depth_required_rejects_none(make_sample: SampleFactory) -> None:
+    sample = replace(make_sample(), depth_path=None)
+    with pytest.raises(DataContractError, match="depth path"):
         prepare_crop(sample, CROP_SIZE)

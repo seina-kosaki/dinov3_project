@@ -129,6 +129,26 @@ def test_process_approved_samples_ready_sample_publishes_cnn_metadata(
     assert (summary.output.cnn_path / "metadata.sqlite3").is_file()
 
 
+@pytest.mark.parametrize("use_depth", [False, True])
+def test_process_padded_crop_keeps_inference_and_export_coordinates(
+    session_root: tuple[Path, Path], tmp_path: Path, use_depth: bool,
+) -> None:
+    repository = SessionSam3Repository(session_root[0], TIMEOUT_SECONDS, use_depth=use_depth)
+    extractor = ArrayExtractor()
+    summary = process_approved_samples(
+        repository.load_ready_samples(), repository, extractor, tmp_path / "delivery", 80,
+        dataset_version=VERSION, use_depth=use_depth, mask_rgb_background=False, mask_depth=False,
+    )
+    assert summary.completed_count == 1
+    assert extractor.last_rgb.size == (80, 80)
+    assert extractor.last_rgb.getpixel((0, 0)) == (0, 0, 0)
+    with sqlite3.connect(summary.output.cnn_path / "metadata.sqlite3") as connection:
+        row = connection.execute("SELECT crop_box_json, depth_path, original_depth_path FROM samples").fetchone()
+    assert row[0] == '{"x1":-8,"y1":-8,"x2":72,"y2":72}'
+    if not use_depth:
+        assert row[1:] == (None, None)
+
+
 @pytest.mark.parametrize("mask_rgb_background", [False, True])
 def test_process_passes_prepared_rgb_and_optional_mask_to_inference(
     session_root: tuple[Path, Path],

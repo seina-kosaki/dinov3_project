@@ -55,8 +55,8 @@ def test_load_settings_default_yaml_returns_positive_crop_size() -> None:
     # 検証
     assert settings.crop_size > 0
     assert settings.mask_depth is False
-    assert settings.mask_rgb_background is True
-    assert settings.targets is None
+    assert settings.mask_rgb_background is False
+    assert settings.targets is not None
 
 
 def test_load_settings_default_version_is_automatic(
@@ -64,6 +64,26 @@ def test_load_settings_default_version_is_automatic(
 ) -> None:
     monkeypatch.delenv("DINOV3_DATASET_VERSION", raising=False)
     assert load_settings().dataset_version is None
+
+
+def test_load_settings_preserves_yaml_depth_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DINOV3_USE_DEPTH", raising=False)
+    assert load_settings().use_depth is False
+
+
+def test_settings_model_default_use_depth_is_true() -> None:
+    assert Settings.model_fields["use_depth"].default is True
+
+
+def test_load_settings_yaml_crop_size_is_1440(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DINOV3_CROP_SIZE", raising=False)
+    assert load_settings().crop_size == 1440
+
+
+@pytest.mark.parametrize("use_depth", [False, True])
+def test_load_settings_env_overrides_use_depth(monkeypatch: pytest.MonkeyPatch, use_depth: bool) -> None:
+    monkeypatch.setenv("DINOV3_USE_DEPTH", str(use_depth).lower())
+    assert load_settings().use_depth is use_depth
 
 
 def test_load_settings_explicit_version_is_preserved(

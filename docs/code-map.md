@@ -1,6 +1,11 @@
 # コードマップ
 
-- `src/main.py`: 設定と処理部品を組み立て、承認済みデータの処理を起動する。
+- `src/main.py`: 設定と処理部品を組み立て、CLIの進捗をログに表示し、depth不足時はモデル読込前に全体を終了する。
+- `src/dinov3_pipeline/common/models.py`: 承認済み入力・特徴量・出力契約と、承認行数・depth不備を含む読込結果を定義する。
+- `src/dinov3_pipeline/data_loading/session_repository.py`: 選択対象の全承認行を検証し、depth有効時の不足情報を収集する。無効時はdepthを解決・検証しない。
+- `src/dinov3_pipeline/data_loading/preprocessing.py`: RGB・maskの検証と固定サイズcrop・画像外0埋めを行い、depth有効時だけdepthを読込・同一座標でcropする。
+- `src/dinov3_pipeline/usecase/sample_processing.py`: 承認・原本の再検証、設定に従うcropと推論、成果物の公開を実行し、推論の進捗を通知する。
+- `src/dinov3_pipeline/saving/cnn_bundle_exporter.py`: CNN/debugを公開し、保存・公開の進捗を通知する。画像外を含む整数crop座標をSQLiteへ保存し、depth無効時はdepthファイルを出力せずSQLiteの2つのdepth pathをNULLにする。
 - `src/test/run_dinov3_pca_demo.py`: 指定画像を16の倍数にリサイズしてDINOv3で推論し、5種類の特徴量をPCA可視化する。
 - `src/dinov3_pipeline/settings.py`: YAML・環境変数から実行設定を読み込み、型と項目ごとの条件を検証する。
 - `src/test/test_self_and_cls.py`: `self`・`cls`・Pydanticのフィールド検証をpytestと直接実行デモで学ぶ。
@@ -9,5 +14,8 @@
 - `docs/structure.md`: プロジェクト全体の構成と責務を説明する。
 - `docs/dinov3_inference_api.md`: DINOv3推論APIの入出力、特徴層の選択、責務境界を定義する。
 - `docs/input_target_selection.md`: 入力root内で解析する日付・セッションの選択条件を定義する。
+- `docs/cli_progress.md`: CLIの準備・推論・保存・公開の進捗表示の仕様を定義する。
 - `docs/cnn_bundle_filename_naming.md`: CNN bundle・debug出力・特徴量ファイルの命名規則を定義する。
 - `docs/contracts/cnn_delivery.md`: CNN向けbundleのファイル構成、SQLite schema、保存・公開契約を定義する。
+- `docs/optional_depth_input.md`: 実装済みのdepth任意化仕様・責務と受け入れ条件を定義する。
+- `docs/fixed_crop_black_padding.md`: 実装済み・手動確認待ちの固定サイズcropの黒パディング座標規則と受け入れ条件を定義する。

@@ -126,6 +126,163 @@ def _row(delivered: Delivered) -> tuple[str, ...]:
     return row
 
 
+def test_progress_distinguishes_pca_and_save_failures(
+    make_sample: SampleFactory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample = make_sample()
+    other = replace(sample, sample_id="other", image_id="other")
+    first = _record(sample, _artifact(tmp_path))
+    second = _record(other, _artifact(tmp_path))
+    second = (second[0], replace(second[1], crop_box=(0, 0, 1, 1)), second[2])
+    events: list[tuple[str, int, int]] = []
+
+    def fail_pca(*args: object, **kwargs: object) -> None:
+        raise DataContractError("PCA failed")
+
+    def report(event: str, processed: int, value: int) -> None:
+        events.append((event, processed, value))
+        if event == "publishing":
+            assert not (tmp_path / "delivery" / "cnn" / VERSION).exists()
+
+    monkeypatch.setattr(cnn_bundle_exporter, "save_pca_visualization", fail_pca)
+    output = export_cnn_bundle(
+        tmp_path / "delivery",
+        CROP_SIZE,
+        VERSION,
+        [first, second],
+        [],
+        progress=report,
+    )
+    assert events == [("saving_start", 0, 2), ("saving", 1, 0), ("saving", 2, 1), ("publishing", 0, 0)]
+    assert output.exported_count == 1 and output.visualization_count == 0
+    with (tmp_path / "delivery" / "debug" / VERSION / "issues.csv").open(encoding="utf-8-sig", newline="") as stream:
+        issues = list(csv.reader(stream))
+    assert "PCA可視化: PCA failed" in issues[1][0]
+    assert "export:" in issues[2][0]
+
+
+@pytest.mark.parametrize("use_depth", [False, True])
+@pytest.mark.parametrize("mask_depth", [False, True])
+@pytest.mark.parametrize("mask_rgb_background", [False, True])
+def test_export_padded_crop_reproduces_from_originals_and_sqlite(
+    make_sample: SampleFactory,
+    tmp_path: Path,
+    use_depth: bool,
+    mask_depth: bool,
+    mask_rgb_background: bool,
+) -> None:
+    sample = make_sample(size=21, mask_box=(0, 0, 8, 8))
+    Image.new("RGB", (21, 21), (13, 14, 15)).save(sample.rgb_path)
+    Image.new("F", (21, 21), 2.75).save(sample.depth_path)
+    sources = [sample.rgb_path, sample.mask_path]
+    if use_depth:
+        sources.append(sample.depth_path)
+    original_bytes = [path.read_bytes() for path in sources]
+    cropped = prepare_crop(sample, CROP_SIZE, mask_depth, mask_rgb_background, use_depth=use_depth)
+    output = export_cnn_bundle(
+        tmp_path / "delivery",
+        CROP_SIZE,
+        VERSION,
+        [(sample, cropped, _artifact(tmp_path))],
+        [],
+        use_depth=use_depth,
+        mask_depth=mask_depth,
+        mask_rgb_background=mask_rgb_background,
+    )
+    with sqlite3.connect(output.cnn_path / "metadata.sqlite3") as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute("SELECT * FROM samples").fetchone()
+        metadata = dict(connection.execute("SELECT key, value FROM dataset_metadata"))
+    box_json = json.loads(row["crop_box_json"])
+    assert box_json == {"x1": -5, "y1": -5, "x2": 27, "y2": 27}
+    box = tuple(box_json[key] for key in ("x1", "y1", "x2", "y2"))
+    with Image.open(output.cnn_path / row["original_mask_path"]) as original:
+        mask = original.convert("L").point(lambda value: 255 if value > 0 else 0).crop(box)
+    modalities = [("rgb", mask_rgb_background), ("mask", False)]
+    if use_depth:
+        modalities.append(("depth", mask_depth))
+    else:
+        assert row["depth_path"] is None
+        assert row["original_depth_path"] is None
+        assert not (output.cnn_path / "depth").exists()
+        assert not (output.cnn_path / "original_depth").exists()
+    for modality, apply_mask in modalities:
+        with Image.open(output.cnn_path / row[f"original_{modality}_path"]) as original:
+            expected = original.crop(box)
+        if modality == "mask":
+            expected = mask
+        if apply_mask:
+            expected = Image.composite(expected, Image.new(expected.mode, expected.size, 0), mask)
+        with Image.open(output.cnn_path / row[f"{modality}_path"]) as saved:
+            assert saved.size == (CROP_SIZE, CROP_SIZE)
+            assert saved.mode == expected.mode
+            np.testing.assert_array_equal(np.asarray(saved), np.asarray(expected))
+            assert np.all(np.asarray(saved)[0] == 0)
+    for key in cnn_bundle_exporter.FEATURE_KEYS:
+        assert np.load(output.cnn_path / row[f"{key}_path"]).shape == (2, 2, 4)
+    assert metadata["crop_size"] == str(CROP_SIZE)
+    for source, before in zip(sources, original_bytes):
+        assert source.read_bytes() == before
+    original_columns = ["original_rgb_path", "original_mask_path"]
+    if use_depth:
+        original_columns.append("original_depth_path")
+    assert [(output.cnn_path / row[column]).read_bytes() for column in original_columns] == original_bytes
+
+
+@pytest.mark.parametrize("box", [(0, 0, 31, 32), (0, 0, 32, 31), (-5.5, -5, 26.5, 27)])
+def test_export_rejects_wrong_box_size_or_noninteger_coordinates(make_sample: SampleFactory, box) -> None:
+    cropped = replace(prepare_crop(make_sample(), CROP_SIZE), crop_box=box)
+    with pytest.raises(DataContractError):
+        cnn_bundle_exporter._validate_cropped_inputs(cropped, CROP_SIZE, True)
+
+
+@pytest.mark.parametrize("has_original_depth", [False, True])
+def test_export_depth_disabled_ignores_even_supplied_depth(
+    make_sample: SampleFactory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_original_depth: bool,
+) -> None:
+    sample = make_sample(size=64, mask_box=(16, 16, 48, 48))
+    cropped = prepare_crop(sample, CROP_SIZE)
+    assert cropped.depth is not None
+
+    def unexpected_save(*args: object, **kwargs: object) -> None:
+        pytest.fail("depth無効時にcrop depthを保存した")
+
+    cropped = replace(cropped, depth=Image.new("F", (1, 1)))
+    monkeypatch.setattr(cropped.depth, "save", unexpected_save)
+    if not has_original_depth:
+        sample = replace(sample, depth_path=None)
+    output = export_cnn_bundle(
+        tmp_path / "delivery",
+        CROP_SIZE,
+        VERSION,
+        [(sample, cropped, _artifact(tmp_path))],
+        [],
+        use_depth=False,
+    )
+    assert output.exported_count == output.visualization_count == 1
+    with sqlite3.connect(output.cnn_path / "metadata.sqlite3") as connection:
+        assert connection.execute("SELECT depth_path, original_depth_path FROM samples").fetchone() == (None, None)
+    assert not (output.cnn_path / "depth").exists()
+    assert not (output.cnn_path / "original_depth").exists()
+
+
+@pytest.mark.parametrize("missing", ["original", "crop"])
+def test_export_depth_required_rejects_missing_depth(make_sample: SampleFactory, tmp_path: Path, missing: str) -> None:
+    sample = make_sample()
+    cropped = prepare_crop(sample, CROP_SIZE)
+    if missing == "original":
+        sample = replace(sample, depth_path=None)
+    else:
+        cropped = replace(cropped, depth=None)
+    with pytest.raises(DataContractError, match="出力できるcropがない"):
+        export_cnn_bundle(tmp_path / "delivery", CROP_SIZE, VERSION, [(sample, cropped, _artifact(tmp_path))], [])
+
+
 @pytest.mark.parametrize(
     "directory",
     [
@@ -205,7 +362,7 @@ def test_export_cnn_bundle_schema_types_nullability_and_primary_keys(delivered: 
             (
                 name,
                 "TEXT",
-                int(index != 0),
+                int(index != 0 and name not in {"depth_path", "original_depth_path"}),
                 None,
                 int(index == 0),
             )
@@ -326,9 +483,7 @@ def test_export_cnn_bundle_depth_background_matches_selected_mask_setting(make_s
         assert rgb.getpixel((0, 0)) == (0, 0, 0)
 
 
-def test_export_cnn_bundle_without_rgb_mask_preserves_rgb_and_mask_output(
-    make_sample: SampleFactory, tmp_path: Path
-) -> None:
+def test_export_cnn_bundle_without_rgb_mask_preserves_rgb_and_mask_output(make_sample: SampleFactory, tmp_path: Path) -> None:
     """RGB背景除去を無効にしてもmask PNGを保存し、depth設定と分離する。"""
     sample = make_sample(size=64, mask_box=(24, 24, 40, 40))
     source_rgb = Image.new("RGB", (64, 64), (13, 14, 15))
@@ -555,14 +710,8 @@ def test_export_cnn_bundle_copies_original_files_and_preserves_crop(
         assert copied_path.read_bytes() == source.read_bytes()
         assert Path(relative).as_posix() == relative
     with sqlite3.connect(output.cnn_path / "metadata.sqlite3") as connection:
-        path_columns = [
-            item[1]
-            for item in connection.execute("PRAGMA table_info(samples)")
-            if item[2] == "TEXT" and item[1].endswith("_path")
-        ]
-        all_paths = connection.execute(
-            f"SELECT {', '.join(path_columns)} FROM samples"
-        ).fetchone()
+        path_columns = [item[1] for item in connection.execute("PRAGMA table_info(samples)") if item[2] == "TEXT" and item[1].endswith("_path")]
+        all_paths = connection.execute(f"SELECT {', '.join(path_columns)} FROM samples").fetchone()
     for relative in all_paths:
         assert not Path(relative).is_absolute()
         assert Path(relative).as_posix() == relative
@@ -601,14 +750,8 @@ def test_export_cnn_bundle_publication_order_and_failure_state(
             assert not cnn.exists()
             with closing(sqlite3.connect(source / "metadata.sqlite3")) as connection:
                 row = connection.execute("SELECT * FROM samples").fetchone()
-                path_columns = [
-                    item[1]
-                    for item in connection.execute("PRAGMA table_info(samples)")
-                    if item[2] == "TEXT" and item[1].endswith("_path")
-                ]
-                path_values = connection.execute(
-                    f"SELECT {', '.join(path_columns)} FROM samples"
-                ).fetchone()
+                path_columns = [item[1] for item in connection.execute("PRAGMA table_info(samples)") if item[2] == "TEXT" and item[1].endswith("_path")]
+                path_values = connection.execute(f"SELECT {', '.join(path_columns)} FROM samples").fetchone()
                 assert all((source / relative).is_file() for relative in path_values)
                 assert connection.execute("SELECT COUNT(*) FROM dataset_metadata").fetchone() == (6,)
         else:
@@ -694,10 +837,7 @@ def test_export_cnn_bundle_multiple_dates_and_sessions_publish_in_sorted_order(m
         pca = root / "debug" / VERSION / item.capture_date / item.session_id / "pca_rgb" / f"{key}.png"
         expected = tmp_path / f"expected-{key}.png"
         cnn_bundle_exporter.save_pca_visualization(
-            tuple(
-                output.cnn_path / f"feature_block_{index}" / f"{key}.npy"
-                for index in range(1, 5)
-            ) + (output.cnn_path / "features" / f"{key}.npy",),
+            tuple(output.cnn_path / f"feature_block_{index}" / f"{key}.npy" for index in range(1, 5)) + (output.cnn_path / "features" / f"{key}.npy",),
             output.cnn_path / "rgb" / f"{key}.png",
             output.cnn_path / "masks" / f"{key}.png",
             expected,

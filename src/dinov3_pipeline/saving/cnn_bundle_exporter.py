@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -46,11 +47,11 @@ CREATE TABLE samples(
     image_id TEXT NOT NULL,
     capture_date TEXT NOT NULL,
     rgb_path TEXT NOT NULL,
-    depth_path TEXT NOT NULL,
+    depth_path TEXT,
     mask_path TEXT NOT NULL,
     original_rgb_path TEXT NOT NULL,
     original_mask_path TEXT NOT NULL,
-    original_depth_path TEXT NOT NULL,
+    original_depth_path TEXT,
     crop_box_json TEXT NOT NULL,
     feature_path TEXT NOT NULL,
     feature_block_1_path TEXT NOT NULL,
@@ -70,17 +71,14 @@ FEATURE_KEYS = (
     "feature_block_3",
     "feature_block_4",
 )
-SAMPLE_INSERT_QUERY = (
-    "INSERT INTO samples VALUES "
-    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-)
+SAMPLE_INSERT_QUERY = "INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
 
 @dataclass
 class _WriteResult:
     """1回の export で作った sample 行・debug 出力・問題一覧をまとめて保持する。"""
 
-    rows: list[tuple[str, ...]] = field(default_factory=list)
+    rows: list[tuple[str | None, ...]] = field(default_factory=list)
     debug_dirs: set[PurePosixPath] = field(default_factory=set)
     issues: list[str] = field(default_factory=list)
     visualization_count: int = 0
@@ -94,8 +92,10 @@ def export_cnn_bundle(
     issues: list[str],
     # 学習メモ: `*`より後ろは名前付きで渡し、位置引数の取り違えを防ぐ。
     *,
+    use_depth: bool = True,
     mask_depth: bool = True,
     mask_rgb_background: bool = True,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> DeliveryOutput:
     """承認済みsampleをCNN bundleとdebug出力へ書き出す。
 
@@ -137,16 +137,19 @@ def export_cnn_bundle(
         bundle.mkdir(parents=True, exist_ok=True)
         for name in (
             RGB_DIR,
-            DEPTH_DIR,
             MASK_DIR,
             ORIGINAL_RGB_DIR,
             ORIGINAL_MASK_DIR,
-            ORIGINAL_DEPTH_DIR,
             FEATURE_DIR,
             *FEATURE_BLOCK_DIRS,
         ):
             (bundle / name).mkdir(parents=True, exist_ok=True)
+        if use_depth:
+            (bundle / DEPTH_DIR).mkdir(parents=True, exist_ok=True)
+            (bundle / ORIGINAL_DEPTH_DIR).mkdir(parents=True, exist_ok=True)
 
+        if progress is not None:
+            progress("saving_start", 0, len(records))
         result = _write_samples(
             records,
             crop_size,
@@ -154,9 +157,13 @@ def export_cnn_bundle(
             bundle,
             debug,
             mask_rgb_background=mask_rgb_background,
+            use_depth=use_depth,
+            progress=progress,
         )
         if not result.rows:
             raise DataContractError("CNN bundleへ出力できるcropがない")
+        if progress is not None:
+            progress("publishing", 0, 0)
         model_name = next(iter(model_names))
         _write_database(
             bundle / METADATA_DB,
@@ -181,7 +188,9 @@ def _write_samples(
     bundle: Path,
     debug: Path,
     *,
+    use_depth: bool,
     mask_rgb_background: bool,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> _WriteResult:
     """整形済みsampleと特徴量を保存し、SQLite行とdebug出力を準備する。
 
@@ -197,27 +206,34 @@ def _write_samples(
         保存成功行、debug directory、issueをまとめた結果。
     """
     result = _WriteResult()
+    processed_count = 0
+    failed_count = 0
     for sample, cropped, feature_set in records:
         key = _asset_key(sample)
         rgb = PurePosixPath(RGB_DIR) / f"{key}{IMAGE_SUFFIX}"
-        depth = PurePosixPath(DEPTH_DIR) / f"{key}{DEPTH_SUFFIX}"
         mask = PurePosixPath(MASK_DIR) / f"{key}{IMAGE_SUFFIX}"
         original_rgb = PurePosixPath(ORIGINAL_RGB_DIR) / f"{key}{sample.rgb_path.suffix}"
         original_mask = PurePosixPath(ORIGINAL_MASK_DIR) / f"{key}{sample.mask_path.suffix}"
-        original_depth = PurePosixPath(ORIGINAL_DEPTH_DIR) / f"{key}{sample.depth_path.suffix}"
         feature = PurePosixPath(FEATURE_DIR) / f"{key}{FEATURE_SUFFIX}"
-        feature_blocks = tuple(
-            PurePosixPath(directory) / f"{key}{FEATURE_SUFFIX}"
-            for directory in FEATURE_BLOCK_DIRS
-        )
+        feature_blocks = tuple(PurePosixPath(directory) / f"{key}{FEATURE_SUFFIX}" for directory in FEATURE_BLOCK_DIRS)
         try:
             _validate_segment(sample.capture_date, "capture date")
             _validate_segment(sample.session_id, "session ID")
-            _validate_cropped_inputs(cropped, crop_size)
+            _validate_cropped_inputs(cropped, crop_size, use_depth)
             _validate_feature_set(feature_set.features)
             _copy_original_image(sample.rgb_path, bundle / original_rgb)
             _copy_original_image(sample.mask_path, bundle / original_mask)
-            _copy_original_image(sample.depth_path, bundle / original_depth)
+            depth_path = None
+            original_depth_path = None
+            if use_depth:
+                if sample.depth_path is None or cropped.depth is None:
+                    raise DataContractError("depth有効時は元depthとcrop depthが必須である")
+                depth = PurePosixPath(DEPTH_DIR) / f"{key}{DEPTH_SUFFIX}"
+                original_depth = PurePosixPath(ORIGINAL_DEPTH_DIR) / f"{key}{sample.depth_path.suffix}"
+                _copy_original_image(sample.depth_path, bundle / original_depth)
+                cropped.depth.save(bundle / depth, format=DEPTH_FORMAT)
+                depth_path = depth.as_posix()
+                original_depth_path = original_depth.as_posix()
             feature_paths = {
                 "feature": feature,
                 "feature_block_1": feature_blocks[0],
@@ -234,7 +250,6 @@ def _write_samples(
 
             cropped.rgb.save(bundle / rgb, format=IMAGE_FORMAT)
             cropped.mask.save(bundle / mask, format=IMAGE_FORMAT)
-            cropped.depth.save(bundle / depth, format=DEPTH_FORMAT)
 
             debug_dir = PurePosixPath(dataset_version) / sample.capture_date / sample.session_id
             try:
@@ -263,11 +278,11 @@ def _write_samples(
                     sample.image_id,
                     sample.capture_date,
                     rgb.as_posix(),
-                    depth.as_posix(),
+                    depth_path,
                     mask.as_posix(),
                     original_rgb.as_posix(),
                     original_mask.as_posix(),
-                    original_depth.as_posix(),
+                    original_depth_path,
                     crop_box_json,
                     feature.as_posix(),
                     *(path.as_posix() for path in feature_blocks),
@@ -275,21 +290,30 @@ def _write_samples(
             )
         except (DataContractError, OSError, ValueError) as error:
             result.issues.append(f"{sample.session_id}/{sample.image_id}: export: {error}")
+            failed_count += 1
+        processed_count += 1
+        if progress is not None:
+            progress("saving", processed_count, failed_count)
     return result
 
 
-def _validate_cropped_inputs(cropped: CroppedInputs, crop_size: int) -> None:
+def _validate_cropped_inputs(cropped: CroppedInputs, crop_size: int, use_depth: bool) -> None:
     """RGB・mask・depthが設定crop_sizeの同じ寸法であることを確認する。"""
     expected_size = (crop_size, crop_size)
     if cropped.rgb.size != expected_size:
         raise DataContractError("整形済みRGB・mask・depthは設定crop_sizeの同じ寸法である必要がある")
-    if cropped.mask.size != expected_size or cropped.depth.size != expected_size:
+    if cropped.mask.size != expected_size:
         raise DataContractError("整形済みRGB・mask・depthは設定crop_sizeの同じ寸法である必要がある")
+    if use_depth:
+        if cropped.depth is None or cropped.depth.size != expected_size:
+            raise DataContractError("整形済みdepthは設定crop_sizeの寸法である必要がある")
     x1, y1, x2, y2 = cropped.crop_box
+    for coordinate in cropped.crop_box:
+        if type(coordinate) is not int:
+            raise DataContractError("crop_boxの座標は整数である必要がある")
     has_expected_width = x2 - x1 == crop_size
     has_expected_height = y2 - y1 == crop_size
-    has_nonnegative_origin = x1 >= 0 and y1 >= 0
-    if not has_expected_width or not has_expected_height or not has_nonnegative_origin:
+    if not has_expected_width or not has_expected_height:
         raise DataContractError("crop_boxは元画像上の有効なhalf-open crop範囲である必要がある")
 
 
@@ -306,16 +330,8 @@ def _validate_feature_set(features: dict[str, np.ndarray]) -> None:
     expected_shape: tuple[int, ...] | None = None
     for key_name in FEATURE_KEYS:
         feature = features[key_name]
-        if (
-            feature.dtype != np.dtype(FEATURE_DTYPE)
-            or feature.ndim != FEATURE_NDIM
-            or feature.shape[0] <= 0
-            or feature.shape[1] <= 0
-            or feature.shape[2] <= 0
-        ):
-            raise DataContractError(
-                f"DINO特徴量は{FEATURE_DTYPE} {FEATURE_LAYOUT} NPYでなければならない"
-            )
+        if feature.dtype != np.dtype(FEATURE_DTYPE) or feature.ndim != FEATURE_NDIM or feature.shape[0] <= 0 or feature.shape[1] <= 0 or feature.shape[2] <= 0:
+            raise DataContractError(f"DINO特徴量は{FEATURE_DTYPE} {FEATURE_LAYOUT} NPYでなければならない")
         if expected_shape is not None and feature.shape != expected_shape:
             raise DataContractError("5種類のDINO特徴量のshapeが一致しない")
         expected_shape = feature.shape
@@ -326,7 +342,7 @@ def _write_database(
     dataset_version: str,
     crop_size: int,
     model_name: str,
-    rows: list[tuple[str, ...]],
+    rows: list[tuple[str | None, ...]],
     *,
     mask_depth: bool,
 ) -> None:

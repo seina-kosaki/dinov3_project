@@ -23,7 +23,7 @@ class CroppedInputs:
 
     rgb: Image.Image
     mask: Image.Image
-    depth: Image.Image
+    depth: Image.Image | None
     crop_box: tuple[int, int, int, int]
 
 
@@ -32,6 +32,8 @@ def prepare_crop(
     crop_size: int,
     mask_depth: bool = True,
     mask_rgb_background: bool = True,
+    *,
+    use_depth: bool = True,
 ) -> CroppedInputs:
     """前景maskを中心に合わせた固定サイズ crop を作成する。
 
@@ -47,9 +49,7 @@ def prepare_crop(
     Raises:
         DataContractError: crop のサイズが不適切な場合や mask が空の場合。
     """
-    rgb, raw_mask, depth = _open_modalities(sample)
-    if crop_size > rgb.width or crop_size > rgb.height:
-        raise DataContractError(f"crop_sizeが元画像より大きい: {sample.sample_id}")
+    rgb, raw_mask, depth = _open_modalities(sample, use_depth)
 
     # mask の前景を 1、背景を 0 に正規化して crop と合成の境界を揃える。
     mask = raw_mask.point(lambda value: MASK_FOREGROUND if value > 0 else 0)
@@ -63,17 +63,19 @@ def prepare_crop(
             Image.new("RGB", (crop_size, crop_size), RGB_BACKGROUND),
             cropped_mask,
         )
-    cropped_depth = depth.crop(crop_box)
-    if mask_depth:
-        cropped_depth = Image.composite(
-            cropped_depth,
-            Image.new(depth.mode, (crop_size, crop_size), DEPTH_BACKGROUND),
-            cropped_mask,
-        )
+    cropped_depth = None
+    if depth is not None:
+        cropped_depth = depth.crop(crop_box)
+        if mask_depth:
+            cropped_depth = Image.composite(
+                cropped_depth,
+                Image.new(depth.mode, (crop_size, crop_size), DEPTH_BACKGROUND),
+                cropped_mask,
+            )
     return CroppedInputs(cropped_rgb, cropped_mask, cropped_depth, crop_box)
 
 
-def _open_modalities(sample: ReadySample) -> tuple[Image.Image, Image.Image, Image.Image]:
+def _open_modalities(sample: ReadySample, use_depth: bool) -> tuple[Image.Image, Image.Image, Image.Image | None]:
     """RGB・mask・depthの3画像を入出力契約に合わせて読み込む。
 
     Args:
@@ -85,16 +87,22 @@ def _open_modalities(sample: ReadySample) -> tuple[Image.Image, Image.Image, Ima
     Raises:
         DataContractError: ファイルを開けない場合、または画像寸法が一致しない場合。
     """
+    depth = None
+    if use_depth and sample.depth_path is None:
+        raise DataContractError(f"depth pathがない: {sample.sample_id}")
     try:
         with Image.open(sample.rgb_path) as source:
             rgb = source.convert("RGB")
         with Image.open(sample.mask_path) as source:
             mask = source.convert("L")
-        with Image.open(sample.depth_path) as source:
-            depth = source.copy()
+        if use_depth and sample.depth_path is not None:
+            with Image.open(sample.depth_path) as source:
+                depth = source.copy()
     except OSError as error:
         raise DataContractError(f"RGB・mask・depthを開けない: {sample.sample_id}") from error
-    if not rgb.size == mask.size == depth.size:
+    if rgb.size != mask.size:
+        raise DataContractError(f"RGB・maskの寸法が一致しない: {sample.sample_id}")
+    if depth is not None and rgb.size != depth.size:
         raise DataContractError(f"RGB・mask・depthの寸法が一致しない: {sample.sample_id}")
     return rgb, mask, depth
 
@@ -130,7 +138,12 @@ def _centered_crop_box(
             f"foreground_height={bottom_bound - top_bound}"
         )
     width, height = image_size
-    # 境界を超えないように、前景の中心位置を crop の中心へ寄せる。
-    left = min(max((left_bound + right_bound - crop_size) // 2, 0), width - crop_size)
-    top = min(max((top_bound + bottom_bound - crop_size) // 2, 0), height - crop_size)
+    if width >= crop_size:
+        left = min(max((left_bound + right_bound - crop_size) // 2, 0), width - crop_size)
+    else:
+        left = -((crop_size - width) // 2)
+    if height >= crop_size:
+        top = min(max((top_bound + bottom_bound - crop_size) // 2, 0), height - crop_size)
+    else:
+        top = -((crop_size - height) // 2)
     return left, top, left + crop_size, top + crop_size
